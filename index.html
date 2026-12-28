@@ -33,6 +33,13 @@ button:not(.primary):hover,a.btn:hover{background:#634328}
 .led-buttons button[disabled]{opacity:.45}
 .led-status{font-size:14px;font-weight:700;letter-spacing:.4px}
 .led-help{width:100%;font-size:13px;color:var(--muted);margin:0}
+
+.temp-controls{width:100%;border-top:1px solid rgba(255,195,92,.22);padding-top:16px;display:grid;grid-template-columns:1fr 1fr auto;gap:12px;align-items:end}
+.temp-controls h3{margin:0 0 4px;font-size:16px}
+.temp-controls .notice{grid-column:1/-1}
+.temp-mode{font-weight:750;color:#ffd16f}
+@media(max-width:700px){.temp-controls{grid-template-columns:1fr 1fr}.temp-controls .actions{grid-column:1/-1}}
+@media(max-width:420px){.temp-controls{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -44,6 +51,12 @@ button:not(.primary):hover,a.btn:hover{background:#634328}
   <div class="led-main"><div class="led-lamp" id="ledLamp"><svg viewBox="0 0 24 24"><path d="M9 18h6m-5 3h4M8 15c0-2-3-3.5-3-7a7 7 0 0 1 14 0c0 3.5-3 5-3 7m-4-1v-4"/></svg></div><div><h2>Kawalan LED</h2><p>GPIO 9 · Status: <span class="led-status" id="ledState" role="status">TIDAK DIKETAHUI</span></p></div></div>
   <div class="led-buttons"><button id="ledOn" disabled>ON</button><button id="ledOff" disabled>OFF</button></div>
   <p class="led-help" id="ledHelp">Menunggu pengesahan status LED daripada ESP32.</p>
+  <div class="temp-controls">
+    <div><h3>Kawalan suhu automatik</h3><p>Mod: <span class="temp-mode" id="tempMode">—</span></p><p id="tempRules">Had suhu: —</p></div>
+    <div><label for="tempSetpoint">Had LED ON (°C)</label><input id="tempSetpoint" type="number" min="0" max="60" step="0.5" value="30"></div>
+    <div class="actions"><button class="primary" id="autoBtn" disabled>Aktifkan AUTO</button><button id="manualBtn" disabled>MANUAL</button></div>
+    <p class="notice" id="tempHelp">LED ON pada had suhu; OFF apabila suhu turun 1°C di bawah had. Menggunakan AHT20.</p>
+  </div>
 </section>
 <section class="metrics" aria-label="Bacaan terkini">
 <div class="metric" style="--accent:#ffaf71"><div class="metric-head"><div class="metric-icon"><svg viewBox="0 0 24 24"><path d="M9 14.8V5a3 3 0 0 1 6 0v9.8a5 5 0 1 1-6 0Z"/><path d="M12 9v8"/></svg></div><span class="sensor">AHT20</span></div><div class="metric-name">Suhu udara</div><div class="value"><span id="temp">—</span><span class="unit">°C</span></div></div>
@@ -71,33 +84,67 @@ let socket=null, ping=null, retry=null, demoTimer=null, history=[], total=0, lat
 const OFFLINE_TIMEOUT=30000;
 let lastMqttAt=null, connectStartedAt=null, deviceState="";
 let brokerReady=false, ledValue=null, ledAt=null, ledPending=null, ledMessage="";
+let tempAuto=null, tempTarget=30, tempConfigAt=null, tempDraftDirty=false, demoTemp=null;
 const metricKeys=['temp','hum','bmpTemp','pressure','alt']; let topic='';
 function status(s,color,msg){$('brokerStatus').textContent=s;$('brokerStatus').style.color=color;$('notice').textContent=msg;}
-function updateLed(){
+function ledReady(){
   const now=Date.now();
-  const ready=mode==='live'&&brokerReady&&socket&&socket.readyState===1&&lastMqttAt!==null&&now-lastMqttAt<OFFLINE_TIMEOUT&&ledAt!==null&&now-ledAt<OFFLINE_TIMEOUT;
-  if(ledPending&&(!ready||now>=ledPending.deadline)){
+  return mode==='live'&&brokerReady&&socket&&socket.readyState===1&&lastMqttAt!==null&&now-lastMqttAt<OFFLINE_TIMEOUT&&ledAt!==null&&now-ledAt<OFFLINE_TIMEOUT;
+}
+function configReady(){
+  return ledReady()&&tempConfigAt!==null&&Date.now()-tempConfigAt<OFFLINE_TIMEOUT;
+}
+function applyDemoTemperature(){
+  if(tempAuto!==true)return;
+  if(!Number.isFinite(demoTemp))ledValue=false;
+  else if(demoTemp>=tempTarget)ledValue=true;
+  else if(demoTemp<=tempTarget-1)ledValue=false;
+}
+function updateLed(){
+  const ready=ledReady(), cfgReady=configReady(), demo=mode==='demo';
+  if(ledPending&&(!ready||Date.now()>=ledPending.deadline)){
     ledMessage=ready?'Tiada pengesahan dalam 8 saat. Cuba semula.':'Sambungan terputus sebelum arahan disahkan.';
     ledPending=null;
   }
-  const demo=mode==='demo';
   const state=demo?(ledValue===true?'ON':'OFF'):ready?(ledValue===true?'ON':'OFF'):'TIDAK DIKETAHUI';
   $('ledState').textContent=state+(demo?' (DEMO)':'');
   $('ledState').style.color=state==='ON'?'#ffdd75':state==='OFF'?'#a7b7cb':'#fb7185';
   $('ledLamp').className='led-lamp'+(state==='ON'?' is-on':'');
-  $('ledOn').disabled=!(ready||demo)||!!ledPending;
-  $('ledOff').disabled=!(ready||demo)||!!ledPending;
-  $('ledHelp').textContent=demo?'Simulasi sahaja — tiada arahan dihantar.':ledPending?'Arahan '+(ledPending.value?'ON':'OFF')+' dihantar. Menunggu pengesahan ESP32…':ledMessage||(!ready?'Menunggu firmware LED dan data MQTT sah daripada ESP32.':'Sedia mengawal LED. Status disahkan melalui data ESP32.');
+  $('ledOn').disabled=!(ready||demo)||!!ledPending||tempAuto===true;
+  $('ledOff').disabled=!(ready||demo)||!!ledPending||tempAuto===true;
+  $('autoBtn').disabled=!(cfgReady||demo)||!!ledPending;
+  $('manualBtn').disabled=!(cfgReady||demo)||!!ledPending||tempAuto!==true;
+  $('tempMode').textContent=(cfgReady||demo)?(tempAuto?'AUTO':'MANUAL')+(demo?' (DEMO)':''):'—';
+  $('tempRules').textContent=(cfgReady||demo)?'ON ≥ '+tempTarget.toFixed(1)+'°C · OFF ≤ '+(tempTarget-1).toFixed(1)+'°C':'Had suhu: —';
+  $('ledHelp').textContent=demo?'Simulasi sahaja — tiada arahan dihantar.':ledPending?'Arahan '+ledPending.command+' dihantar. Menunggu pengesahan ESP32…':ledMessage||(!ready?'Menunggu firmware LED dan data MQTT sah daripada ESP32.':tempAuto?'LED dikawal secara automatik oleh ESP32. Pilih MANUAL untuk butang ON/OFF.':'Sedia mengawal LED. Status disahkan melalui data ESP32.');
+  $('tempHelp').textContent=!(cfgReady||demo)?'Muat naik kod Arduino terkini dan tunggu data MQTT ESP32.':'LED ON pada had suhu; OFF 1°C di bawah had. AHT20 tidak sah = LED OFF dalam AUTO.';
 }
-function commandLed(value){
-  if(mode==='demo'){ledValue=value;updateLed();return;}
-  if(!brokerReady||!socket||socket.readyState!==1||lastMqttAt===null||Date.now()-lastMqttAt>=OFFLINE_TIMEOUT||ledAt===null||Date.now()-ledAt>=OFFLINE_TIMEOUT||ledPending){updateLed();return;}
+function sendControl(command,kind,value){
+  if(!ledReady()||ledPending||(kind!=='led'&&!configReady())){updateLed();return;}
   ledMessage='';
   try{
-    socket.send(packet(0x30,[...ascii(topic+'/led/set'),...enc.encode(value?'ON':'OFF')]));
-    ledPending={value,deadline:Date.now()+8000};
+    socket.send(packet(0x30,[...ascii(topic+'/led/set'),...enc.encode(command)]));
+    ledPending={command,kind,value,deadline:Date.now()+8000};
   }catch(e){ledMessage='Arahan tidak dapat dihantar. Cuba semula.';}
   updateLed();
+}
+function commandLed(value){
+  if(tempAuto===true)return;
+  if(mode==='demo'){ledValue=value;updateLed();return;}
+  sendControl(value?'ON':'OFF','led',value);
+}
+function commandTemp(auto){
+  if(auto){
+    const raw=$('tempSetpoint').value.trim(), val=Number(raw);
+    if(!raw||!Number.isFinite(val)||val<0||val>60||Math.abs(val*2-Math.round(val*2))>0.00001){
+      $('tempHelp').textContent='Masukkan had suhu antara 0 hingga 60°C dalam langkah 0.5°C.';return;
+    }
+    if(mode==='demo'){tempAuto=true;tempTarget=val;tempDraftDirty=false;applyDemoTemperature();updateLed();return;}
+    sendControl('AUTO:'+val.toFixed(1),'auto',val);
+  }else{
+    if(mode==='demo'){tempAuto=false;updateLed();return;}
+    sendControl('MANUAL','manual',false);
+  }
 }
 function updateDeviceStatus(){
   const now=Date.now();
@@ -124,12 +171,12 @@ function updateDeviceStatus(){
 function clock(){let now=new Date();$('clock').textContent=now.toLocaleTimeString('ms-MY');$('date').textContent=now.toLocaleDateString('ms-MY',{weekday:'long',day:'numeric',month:'long',year:'numeric'});updateDeviceStatus();}
 setInterval(clock,1000);clock();
 function clearData(){history=[];latest=null;total=0;$('count').textContent='0';$('last').textContent='—';for(let k of ['temp','hum','pressure','alt','bmpTemp','pa','kpa'])$(k).textContent='—'+(k==='bmpTemp'?' °C':'');drawAll();}
-function close(){generation++; desired=false;brokerReady=false;ledPending=null;ledMessage='';ledValue=null;ledAt=null;clearTimeout(retry);clearInterval(ping);clearInterval(demoTimer);if(socket){socket.onclose=null;socket.close();socket=null;}buffer=new Uint8Array();waitingPing=false;}
+function close(){generation++; desired=false;brokerReady=false;ledPending=null;ledMessage='';ledValue=null;ledAt=null;tempAuto=null;tempConfigAt=null;tempDraftDirty=false;clearTimeout(retry);clearInterval(ping);clearInterval(demoTimer);if(socket){socket.onclose=null;socket.close();socket=null;}buffer=new Uint8Array();waitingPing=false;}
 function ascii(s){const b=enc.encode(s);return [b.length>>8,b.length&255,...b]}
 function packet(header,body){let n=body.length, bytes=[header];do{let x=n%128;n=Math.floor(n/128);if(n)x|=128;bytes.push(x)}while(n);return Uint8Array.from([...bytes,...body]);}
 function mqttConnect(){let client='atmos-'+Math.random().toString(16).slice(2,14);return packet(0x10,[0,4,77,81,84,84,4,2,0,30,...ascii(client)]);}
 function schedule(g){if(g===generation&&desired){clearTimeout(retry);retry=setTimeout(()=>open(g),5000);}}
-function open(g){if(g!==generation||!desired)return;brokerReady=false;ledValue=null;ledAt=null;ledPending=null;ledMessage='';updateLed();let url=$('broker').value.trim();status('Menyambung','#fbbf24','Menyambung ke broker MQTT…');let ws;try{ws=new WebSocket(url,'mqtt')}catch(e){status('URL tidak sah','#fb7185','Semak alamat WebSocket.');desired=false;return;}socket=ws;ws.binaryType='arraybuffer';buffer=new Uint8Array();waitingPing=false;let connectionTimeout=setTimeout(()=>{if(ws.readyState!==3&&g===generation)ws.close();},12000);
+function open(g){if(g!==generation||!desired)return;brokerReady=false;ledValue=null;ledAt=null;tempAuto=null;tempConfigAt=null;ledPending=null;ledMessage='';updateLed();let url=$('broker').value.trim();status('Menyambung','#fbbf24','Menyambung ke broker MQTT…');let ws;try{ws=new WebSocket(url,'mqtt')}catch(e){status('URL tidak sah','#fb7185','Semak alamat WebSocket.');desired=false;return;}socket=ws;ws.binaryType='arraybuffer';buffer=new Uint8Array();waitingPing=false;let connectionTimeout=setTimeout(()=>{if(ws.readyState!==3&&g===generation)ws.close();},12000);
 ws.onopen=()=>{if(g!==generation)return;ws.send(mqttConnect());};
 ws.onmessage=e=>{if(g!==generation)return;const incoming=new Uint8Array(e.data), combined=new Uint8Array(buffer.length+incoming.length);combined.set(buffer);combined.set(incoming,buffer.length);buffer=combined;
 while(buffer.length>=2){let len=0,m=1,p=1,b;do{if(p>=buffer.length)return;b=buffer[p++];len+=(b&127)*m;m*=128;if(p>5||len>1000000){ws.close();return;}}while(b&128);if(buffer.length<p+len)return;let h=buffer[0],body=buffer.slice(p,p+len);buffer=buffer.slice(p+len);
@@ -143,13 +190,21 @@ ws.onerror=()=>{if(g===generation){brokerReady=false;updateLed();status('Ralat s
 ws.onclose=()=>{clearTimeout(connectionTimeout);clearInterval(ping);if(g===generation&&desired){brokerReady=false;updateLed();status('Sambungan terputus','#fbbf24','Mencuba sambung semula dalam 5 saat…');schedule(g);}};
 }
 function connect(){let t=$('topic').value.trim(),u=$('broker').value.trim();if(!t||t.length>300||/[#+\u0000]/.test(t)){status('Topic tidak sah','#fb7185','Masukkan topic tepat tanpa wildcard.');return;}if(!/^wss:\/\//i.test(u)){status('URL tidak sah','#fb7185','Gunakan wss:// untuk sambungan WebSocket selamat.');return;}close();clearData();topic=t;mode='live';desired=true;lastMqttAt=null;connectStartedAt=Date.now();updateDeviceStatus();open(generation);}
-function receive(o){if(!o||typeof o!=='object')return false;const row={t:Date.now(),source:mode==='demo'?'demo':'mqtt'};for(let k of metricKeys){row[k]=typeof o[k]==='number'&&Number.isFinite(o[k])?o[k]:null;}if(!metricKeys.some(k=>row[k]!==null)&&!(row.source==='mqtt'&&typeof o.led==='boolean'))return false;latest=row;if(row.source==='mqtt'){lastMqttAt=row.t;if(typeof o.led==='boolean'){ledValue=o.led;ledAt=row.t;if(ledPending&&ledPending.value===ledValue){ledMessage='ESP32 mengesahkan LED '+(ledValue?'ON.':'OFF.');ledPending=null;}}}history.push(row);if(history.length>60)history.shift();total++;const fmt=(v,d=2)=>v===null?'—':v.toFixed(d);for(let k of metricKeys)$(k).textContent=fmt(row[k])+(k==='bmpTemp'?' °C':'');$('pa').textContent=row.pressure===null?'—':fmt(row.pressure*100)+' Pa';$('kpa').textContent=row.pressure===null?'—':fmt(row.pressure/10)+' kPa';$('count').textContent=total;$('last').textContent=new Date(row.t).toLocaleTimeString('ms-MY');drawAll();updateDeviceStatus();return true;}
+function receive(o){if(!o||typeof o!=='object')return false;const row={t:Date.now(),source:mode==='demo'?'demo':'mqtt'};for(let k of metricKeys){row[k]=typeof o[k]==='number'&&Number.isFinite(o[k])?o[k]:null;}if(!metricKeys.some(k=>row[k]!==null)&&!(row.source==='mqtt'&&typeof o.led==='boolean'))return false;latest=row;if(row.source==='mqtt'){lastMqttAt=row.t;if(typeof o.led==='boolean'){ledValue=o.led;ledAt=row.t;if(ledPending&&ledPending.kind==='led'&&ledPending.value===ledValue){ledMessage='ESP32 mengesahkan LED '+(ledValue?'ON.':'OFF.');ledPending=null;}}
+if(typeof o.auto==='boolean'&&typeof o.setpoint==='number'&&Number.isFinite(o.setpoint)&&o.setpoint>=0&&o.setpoint<=60){
+  tempAuto=o.auto;tempTarget=o.setpoint;tempConfigAt=row.t;
+  if(ledPending&&((ledPending.kind==='auto'&&tempAuto&&Math.abs(tempTarget-ledPending.value)<0.001)||(ledPending.kind==='manual'&&!tempAuto))){
+    ledMessage='ESP32 mengesahkan mod '+(tempAuto?'AUTO.':'MANUAL.');if(ledPending.kind==='auto')tempDraftDirty=false;ledPending=null;
+  }
+  if(!tempDraftDirty)$('tempSetpoint').value=String(tempTarget);
+}
+}else{demoTemp=row.temp;applyDemoTemperature();}history.push(row);if(history.length>60)history.shift();total++;const fmt=(v,d=2)=>v===null?'—':v.toFixed(d);for(let k of metricKeys)$(k).textContent=fmt(row[k])+(k==='bmpTemp'?' °C':'');$('pa').textContent=row.pressure===null?'—':fmt(row.pressure*100)+' Pa';$('kpa').textContent=row.pressure===null?'—':fmt(row.pressure/10)+' kPa';$('count').textContent=total;$('last').textContent=new Date(row.t).toLocaleTimeString('ms-MY');drawAll();updateDeviceStatus();return true;}
 function draw(id,series){let c=$(id),r=c.getBoundingClientRect(),dpr=window.devicePixelRatio||1,w=r.width,h=r.height;c.width=Math.max(1,w*dpr);c.height=Math.max(1,h*dpr);let ctx=c.getContext('2d');ctx.scale(dpr,dpr);ctx.font='11px system-ui';const vals=history.flatMap(row=>series.map(s=>row[s[0]])).filter(Number.isFinite);if(!vals.length){ctx.fillStyle='#9aaec3';ctx.textAlign='center';ctx.fillText('Menunggu bacaan sensor',w/2,h/2);return;}let lo=Math.min(...vals),hi=Math.max(...vals),pad=Math.max((hi-lo)*.15,.2);lo-=pad;hi+=pad;const l=48,right=w-10,top=12,bottom=h-25;ctx.textAlign='right';for(let i=0;i<5;i++){let y=top+(bottom-top)*i/4;ctx.strokeStyle='#293b50';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(l,y);ctx.lineTo(right,y);ctx.stroke();ctx.fillStyle='#9aaec3';ctx.fillText((hi-(hi-lo)*i/4).toFixed(1),l-7,y+4);}const x=i=>l+(right-l)*i/Math.max(1,history.length-1);const y=v=>bottom-(v-lo)/(hi-lo)*(bottom-top);for(let [key,color] of series){ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=2;let active=false;ctx.beginPath();history.forEach((v,i)=>{if(v[key]===null){active=false;return;}if(active)ctx.lineTo(x(i),y(v[key]));else ctx.moveTo(x(i),y(v[key]));active=true;});ctx.stroke();history.forEach((v,i)=>{if(v[key]===null)return;ctx.beginPath();ctx.arc(x(i),y(v[key]),history.length<15?2.5:1.4,0,Math.PI*2);ctx.fill();});}ctx.fillStyle='#9aaec3';ctx.textAlign='left';ctx.fillText(new Date(history[0].t).toLocaleTimeString('ms-MY'),l,h-5);if(history.length>1){ctx.textAlign='right';ctx.fillText(new Date(history.at(-1).t).toLocaleTimeString('ms-MY'),right,h-5);}}
 function drawAll(){draw('tempPlot',[['temp','#ffaf71'],['bmpTemp','#ba9cff']]);draw('humPlot',[['hum','#66c9ff']]);draw('pressurePlot',[['pressure','#4ce1bc']]);draw('altPlot',[['alt','#ba9cff']]);}
 function download(content,name,type){const url=URL.createObjectURL(new Blob([content],{type}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-$('ledOn').onclick=()=>commandLed(true);$('ledOff').onclick=()=>commandLed(false);$('connect').onclick=connect;$('disconnect').onclick=()=>{close();mode='idle';updateDeviceStatus();status('Terputus','#94a3b8','Sambungan dihentikan; bacaan yang tinggal ialah bacaan lama.');};$('demo').onclick=()=>{close();clearData();mode='demo';ledValue=false;updateDeviceStatus();status('Mod demo','#ba9cff','SIMULASI — bukan bacaan daripada sensor sebenar.');let i=0;const tick=()=>{i++;let p=1011+Math.sin(i/7)*1.5+Math.random()*.2;receive({temp:28+Math.sin(i/9)*1.4,bmpTemp:28.8+Math.sin(i/9)*1.3,hum:74+Math.cos(i/8)*6,pressure:p,alt:44330*(1-Math.pow(p/1013.25,.1903))});};tick();demoTimer=setInterval(tick,2000);};
+$('tempSetpoint').oninput=()=>{tempDraftDirty=true;};$('autoBtn').onclick=()=>commandTemp(true);$('manualBtn').onclick=()=>commandTemp(false);$('ledOn').onclick=()=>commandLed(true);$('ledOff').onclick=()=>commandLed(false);$('connect').onclick=connect;$('disconnect').onclick=()=>{close();mode='idle';updateDeviceStatus();status('Terputus','#94a3b8','Sambungan dihentikan; bacaan yang tinggal ialah bacaan lama.');};$('demo').onclick=()=>{close();clearData();mode='demo';ledValue=false;tempAuto=false;tempTarget=30;tempDraftDirty=false;$('tempSetpoint').value='30';demoTemp=null;updateDeviceStatus();status('Mod demo','#ba9cff','SIMULASI — bukan bacaan daripada sensor sebenar.');let i=0;const tick=()=>{i++;let p=1011+Math.sin(i/7)*1.5+Math.random()*.2;receive({temp:30+Math.sin(i/9)*2.2,bmpTemp:30.8+Math.sin(i/9)*2.1,hum:74+Math.cos(i/8)*6,pressure:p,alt:44330*(1-Math.pow(p/1013.25,.1903))});};tick();demoTimer=setInterval(tick,2000);};
 $('clear').onclick=clearData;$('csv').onclick=()=>{if(!history.length){$('notice').textContent='Tiada data untuk dieksport.';return;}download('mode,time,temp_c,hum_pct,bmp_temp_c,pressure_hpa,alt_m\n'+history.map(r=>[r.source,new Date(r.t).toISOString(),...metricKeys.map(k=>r[k]??'')].join(',')).join('\n'),'atmos-readings.csv','text/csv');};
-$('arduino').onclick=()=>download("#include <Wire.h>\n#include <WiFi.h>\n#include <PubSubClient.h>\n#include <Adafruit_AHTX0.h>\n#include <Adafruit_BMP280.h>\n\n#define SDA_PIN 12\n#define SCL_PIN 11\n#define LED_PIN 9\nconst float SEA_LEVEL_HPA = 1013.25;\n\n// Tukar kepada Wi-Fi sendiri. Jangan kongsi kata laluan.\nconst char* WIFI_SSID = \"NAMA_WIFI\";\nconst char* WIFI_PASSWORD = \"PASSWORD_WIFI\";\nconst char* MQTT_HOST = \"test.mosquitto.org\";\nconst int MQTT_PORT = 1883;\nconst char* MQTT_TOPIC = \"atmos/esp32/7c9e2f1a/weather\";\nconst char* LED_TOPIC = \"atmos/esp32/7c9e2f1a/weather/led/set\";\n\nAdafruit_AHTX0 aht;\nAdafruit_BMP280 bmp;\nWiFiClient net;\nPubSubClient mqtt(net);\nbool ahtOK = false, bmpOK = false;\nbool ledOn = false, reportNow = true;\nunsigned long lastRead = 0, lastConnect = 0, lastWiFi = 0;\n\nvoid formatValue(float v, char* out, size_t n) {\n  if (isfinite(v)) snprintf(out, n, \"%.2f\", v);\n  else snprintf(out, n, \"null\");\n}\n\nvoid onMqttMessage(char* topic, byte* payload, unsigned int length) {\n  if (strcmp(topic, LED_TOPIC) != 0) return;\n  if (length == 2 && memcmp(payload, \"ON\", 2) == 0) {\n    ledOn = true;\n  } else if (length == 3 && memcmp(payload, \"OFF\", 3) == 0) {\n    ledOn = false;\n  } else {\n    return; // Abaikan arahan tidak sah.\n  }\n  digitalWrite(LED_PIN, ledOn ? HIGH : LOW);\n  reportNow = true; // Sahkan keadaan sebenar dalam JSON seterusnya.\n  Serial.println(ledOn ? \"LED GPIO 9: ON\" : \"LED GPIO 9: OFF\");\n}\n\nvoid setup() {\n  pinMode(LED_PIN, OUTPUT);\n  digitalWrite(LED_PIN, LOW); // LED OFF sewaktu boot.\n  Serial.begin(115200);\n  delay(1000);\n  Wire.begin(SDA_PIN, SCL_PIN);\n  ahtOK = aht.begin(&Wire);\n  bmpOK = bmp.begin(0x76);\n  if (!bmpOK) bmpOK = bmp.begin(0x77);\n  Serial.println(ahtOK ? \"AHT20 OK\" : \"AHT20 ERROR\");\n  Serial.println(bmpOK ? \"BMP280 OK\" : \"BMP280 ERROR\");\n  WiFi.mode(WIFI_STA);\n  WiFi.setAutoReconnect(true);\n  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);\n  mqtt.setServer(MQTT_HOST, MQTT_PORT);\n  mqtt.setCallback(onMqttMessage);\n  mqtt.setBufferSize(512);\n  mqtt.setSocketTimeout(3);\n}\n\nvoid loop() {\n  unsigned long now = millis();\n  if (WiFi.status() != WL_CONNECTED) {\n    if (now - lastWiFi >= 15000) {\n      lastWiFi = now;\n      WiFi.reconnect();\n      Serial.println(\"Menyambung Wi-Fi...\");\n    }\n  } else {\n    if (!mqtt.connected() && now - lastConnect >= 5000) {\n      lastConnect = now;\n      String clientId = \"atmos-\";\n      clientId += String((uint32_t)ESP.getEfuseMac(), HEX);\n      if (mqtt.connect(clientId.c_str())) {\n        if (mqtt.subscribe(LED_TOPIC, 0)) {\n          Serial.println(\"MQTT connected; LED subscribed\");\n          reportNow = true;\n        } else {\n          Serial.println(\"Subscribe gagal\");\n          mqtt.disconnect();\n        }\n      } else {\n        Serial.printf(\"MQTT gagal: %d\\n\", mqtt.state());\n      }\n    }\n    if (mqtt.connected()) mqtt.loop();\n  }\n\n  if (reportNow || now - lastRead >= 2000) {\n    reportNow = false;\n    lastRead = now;\n    float temp = NAN, hum = NAN, bmpTemp = NAN, pressure = NAN, alt = NAN;\n    if (ahtOK) {\n      sensors_event_t h, t;\n      if (aht.getEvent(&h, &t)) {\n        temp = t.temperature;\n        hum = h.relative_humidity;\n      }\n    }\n    if (bmpOK) {\n      bmpTemp = bmp.readTemperature();\n      pressure = bmp.readPressure() / 100.0f;\n      if (isfinite(pressure) && pressure > 0)\n        alt = 44330.0f * (1.0f - powf(pressure / SEA_LEVEL_HPA, 0.1903f));\n    }\n    char t[24], h[24], b[24], p[24], a[24], json[256];\n    formatValue(temp, t, sizeof(t));\n    formatValue(hum, h, sizeof(h));\n    formatValue(bmpTemp, b, sizeof(b));\n    formatValue(pressure, p, sizeof(p));\n    formatValue(alt, a, sizeof(a));\n\n    snprintf(json, sizeof(json),\n      \"{\\\"temp\\\":%s,\\\"hum\\\":%s,\\\"bmpTemp\\\":%s,\\\"pressure\\\":%s,\\\"alt\\\":%s,\\\"led\\\":%s}\",\n      t, h, b, p, a, ledOn ? \"true\" : \"false\");\n\n    Serial.println(\"==============================\");\n    Serial.printf(\"Suhu AHT20 : %.2f C\\n\", temp);\n    Serial.printf(\"Kelembapan : %.2f %%\\n\", hum);\n    Serial.printf(\"Suhu BMP280: %.2f C\\n\", bmpTemp);\n    Serial.printf(\"Tekanan    : %.2f Pa | %.2f hPa | %.2f kPa\\n\",\n      pressure * 100.0f, pressure, pressure / 10.0f);\n    Serial.printf(\"Altitud    : %.2f m\\n\", alt);\n    Serial.println(ledOn ? \"LED        : ON\" : \"LED        : OFF\");\n    Serial.println(json);\n    if (mqtt.connected()) {\n      Serial.println(mqtt.publish(MQTT_TOPIC, json, false)\n        ? \"Data dihantar\" : \"Publish gagal\");\n    }\n  }\n}\n",'Atmos_ESP32_LED.ino','text/plain');
+$('arduino').onclick=()=>download("#include <Wire.h>\n#include <WiFi.h>\n#include <PubSubClient.h>\n#include <Adafruit_AHTX0.h>\n#include <Adafruit_BMP280.h>\n#include <stdlib.h>\n#include <string.h>\n\n#define SDA_PIN 12\n#define SCL_PIN 11\n#define LED_PIN 9\nconst float SEA_LEVEL_HPA = 1013.25;\n\n// Tukar kepada Wi-Fi sendiri. Jangan kongsi kata laluan.\nconst char* WIFI_SSID = \"NAMA_WIFI\";\nconst char* WIFI_PASSWORD = \"PASSWORD_WIFI\";\nconst char* MQTT_HOST = \"test.mosquitto.org\";\nconst int MQTT_PORT = 1883;\nconst char* MQTT_TOPIC = \"atmos/esp32/7c9e2f1a/weather\";\nconst char* LED_TOPIC = \"atmos/esp32/7c9e2f1a/weather/led/set\";\n\nAdafruit_AHTX0 aht;\nAdafruit_BMP280 bmp;\nWiFiClient net;\nPubSubClient mqtt(net);\nbool ahtOK = false, bmpOK = false;\nbool ledOn = false, reportNow = true;\nbool autoMode = false; // Boot dalam mod manual dengan LED OFF.\nfloat setpoint = 30.0f;\nconst float HYSTERESIS = 1.0f;\nunsigned long lastRead = 0, lastConnect = 0, lastWiFi = 0;\n\nvoid formatValue(float v, char* out, size_t n) {\n  if (isfinite(v)) snprintf(out, n, \"%.2f\", v);\n  else snprintf(out, n, \"null\");\n}\n\n// Logik AUTO dijalankan pada ESP32, bukan dalam dashboard.\nvoid applyTemperature(float temp) {\n  if (!autoMode) return;\n  if (!isfinite(temp)) {\n    ledOn = false; // Matikan LED jika bacaan AHT20 tidak sah.\n  } else if (temp >= setpoint) {\n    ledOn = true;\n  } else if (temp <= setpoint - HYSTERESIS) {\n    ledOn = false;\n  }\n  // Di antara dua had, kekalkan keadaan LED sebelumnya.\n  digitalWrite(LED_PIN, ledOn ? HIGH : LOW);\n}\n\nvoid onMqttMessage(char* topic, byte* payload, unsigned int length) {\n  if (strcmp(topic, LED_TOPIC) != 0) return;\n\n  if (length == 2 && memcmp(payload, \"ON\", 2) == 0) {\n    autoMode = false;\n    ledOn = true;\n  } else if (length == 3 && memcmp(payload, \"OFF\", 3) == 0) {\n    autoMode = false;\n    ledOn = false;\n  } else if (length == 6 && memcmp(payload, \"MANUAL\", 6) == 0) {\n    autoMode = false;\n  } else if (length > 5 && length < 24 && memcmp(payload, \"AUTO:\", 5) == 0) {\n    char value[24] = {};\n    memcpy(value, payload + 5, length - 5);\n    // Hadkan format kepada digit dan titik perpuluhan.\n    for (unsigned int i = 0; i < length - 5; i++) {\n      if ((value[i] < '0' || value[i] > '9') && value[i] != '.') return;\n    }\n    char* end;\n    float requested = strtof(value, &end);\n    if (end == value || *end != '\\0' || !isfinite(requested) ||\n        requested < 0.0f || requested > 60.0f) return;\n    setpoint = requested;\n    autoMode = true;\n  } else {\n    return; // Abaikan arahan tidak sah.\n  }\n\n  if (!autoMode) digitalWrite(LED_PIN, ledOn ? HIGH : LOW);\n  reportNow = true; // Baca suhu dan laporkan status dengan segera.\n  Serial.println(autoMode ? \"Mod AUTO suhu\" : \"Mod MANUAL\");\n}\n\nvoid setup() {\n  pinMode(LED_PIN, OUTPUT);\n  digitalWrite(LED_PIN, LOW); // LED OFF sewaktu boot.\n  Serial.begin(115200);\n  delay(1000);\n  Wire.begin(SDA_PIN, SCL_PIN);\n  ahtOK = aht.begin(&Wire);\n  bmpOK = bmp.begin(0x76);\n  if (!bmpOK) bmpOK = bmp.begin(0x77);\n  Serial.println(ahtOK ? \"AHT20 OK\" : \"AHT20 ERROR\");\n  Serial.println(bmpOK ? \"BMP280 OK\" : \"BMP280 ERROR\");\n  WiFi.mode(WIFI_STA);\n  WiFi.setAutoReconnect(true);\n  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);\n  mqtt.setServer(MQTT_HOST, MQTT_PORT);\n  mqtt.setCallback(onMqttMessage);\n  mqtt.setBufferSize(512);\n  mqtt.setSocketTimeout(3);\n}\n\nvoid loop() {\n  unsigned long now = millis();\n  if (WiFi.status() != WL_CONNECTED) {\n    if (now - lastWiFi >= 15000) {\n      lastWiFi = now;\n      WiFi.reconnect();\n      Serial.println(\"Menyambung Wi-Fi...\");\n    }\n  } else {\n    if (!mqtt.connected() && now - lastConnect >= 5000) {\n      lastConnect = now;\n      String clientId = \"atmos-\";\n      clientId += String((uint32_t)ESP.getEfuseMac(), HEX);\n      if (mqtt.connect(clientId.c_str())) {\n        if (mqtt.subscribe(LED_TOPIC, 0)) {\n          Serial.println(\"MQTT connected; LED subscribed\");\n          reportNow = true;\n        } else {\n          Serial.println(\"Subscribe gagal\");\n          mqtt.disconnect();\n        }\n      } else {\n        Serial.printf(\"MQTT gagal: %d\\n\", mqtt.state());\n      }\n    }\n    if (mqtt.connected()) mqtt.loop();\n  }\n\n  if (reportNow || now - lastRead >= 2000) {\n    reportNow = false;\n    lastRead = now;\n    float temp = NAN, hum = NAN, bmpTemp = NAN, pressure = NAN, alt = NAN;\n    if (ahtOK) {\n      sensors_event_t h, t;\n      if (aht.getEvent(&h, &t)) {\n        temp = t.temperature;\n        hum = h.relative_humidity;\n      }\n    }\n    if (bmpOK) {\n      bmpTemp = bmp.readTemperature();\n      pressure = bmp.readPressure() / 100.0f;\n      if (isfinite(pressure) && pressure > 0)\n        alt = 44330.0f * (1.0f - powf(pressure / SEA_LEVEL_HPA, 0.1903f));\n    }\n    applyTemperature(temp);\n    char t[24], h[24], b[24], p[24], a[24], json[320];\n    formatValue(temp, t, sizeof(t));\n    formatValue(hum, h, sizeof(h));\n    formatValue(bmpTemp, b, sizeof(b));\n    formatValue(pressure, p, sizeof(p));\n    formatValue(alt, a, sizeof(a));\n\n    snprintf(json, sizeof(json),\n      \"{\\\"temp\\\":%s,\\\"hum\\\":%s,\\\"bmpTemp\\\":%s,\\\"pressure\\\":%s,\\\"alt\\\":%s,\\\"led\\\":%s,\\\"auto\\\":%s,\\\"setpoint\\\":%.2f}\",\n      t, h, b, p, a, ledOn ? \"true\" : \"false\", autoMode ? \"true\" : \"false\", setpoint);\n\n    Serial.println(\"==============================\");\n    Serial.printf(\"Suhu AHT20 : %.2f C\\n\", temp);\n    Serial.printf(\"Kelembapan : %.2f %%\\n\", hum);\n    Serial.printf(\"Suhu BMP280: %.2f C\\n\", bmpTemp);\n    Serial.printf(\"Tekanan    : %.2f Pa | %.2f hPa | %.2f kPa\\n\",\n      pressure * 100.0f, pressure, pressure / 10.0f);\n    Serial.printf(\"Altitud    : %.2f m\\n\", alt);\n    Serial.println(ledOn ? \"LED        : ON\" : \"LED        : OFF\");\n    Serial.printf(\"Mod        : %s | ON >= %.2f C | OFF <= %.2f C\\n\",\n      autoMode ? \"AUTO\" : \"MANUAL\", setpoint, setpoint - HYSTERESIS);\n    Serial.println(json);\n    if (mqtt.connected()) {\n      Serial.println(mqtt.publish(MQTT_TOPIC, json, false)\n        ? \"Data dihantar\" : \"Publish gagal\");\n    }\n  }\n}\n",'Atmos_ESP32_LED.ino','text/plain');
 window.addEventListener('resize',drawAll);drawAll();connect();
 </script>
 </body>
